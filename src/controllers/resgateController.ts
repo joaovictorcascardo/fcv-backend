@@ -20,9 +20,9 @@ function lerMotivo(valor: unknown): string | undefined | null {
 }
 
 async function decidir(req: Request, res: Response, aprovar: boolean) {
-  const codigo = normalizarCodigo(req.params.codigo);
-  if (!codigo) {
-    res.status(400).json({ erro: "Informe o código do QR ou o código de 6 letras" });
+  const id = validarId(req.params.id);
+  if (!id) {
+    res.status(400).json({ erro: MENSAGEM_ID_INVALIDO });
     return;
   }
   const canal = lerCanal(req.body?.canal_validacao);
@@ -36,7 +36,7 @@ async function decidir(req: Request, res: Response, aprovar: boolean) {
     return;
   }
   try {
-    res.json(await resgateModel.decidir(res.locals.usuario.id, codigo, aprovar, canal, motivo));
+    res.json(await resgateModel.decidir(res.locals.usuario.id, id, aprovar, canal, motivo));
   } catch (erro) {
     responderErro(res, erro);
   }
