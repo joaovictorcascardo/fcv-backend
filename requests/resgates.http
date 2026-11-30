@@ -76,11 +76,15 @@ GET {{api}}/validacao/{{codigo}}
 Authorization: Bearer {{academia}}
 
 ###
+# @name validar
 GET {{api}}/validacao/{{token}}
 Authorization: Bearer {{farmacia}}
 
 ###
-POST {{api}}/validacao/{{codigo}}/aprovar
+@validacaoId = {{validar.response.body.$.id}}
+
+###
+POST {{api}}/validacao/{{validacaoId}}/aprovar
 Authorization: Bearer {{farmacia}}
 Content-Type: application/json
 
@@ -89,7 +93,7 @@ Content-Type: application/json
 }
 
 ###
-POST {{api}}/validacao/{{codigo}}/aprovar
+POST {{api}}/validacao/{{validacaoId}}/aprovar
 Authorization: Bearer {{farmacia}}
 
 ###
