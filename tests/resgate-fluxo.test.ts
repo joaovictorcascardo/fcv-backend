@@ -205,6 +205,19 @@ function estadoBase(): EstadoBanco {
   };
 }
 
+function criarBarreira(total: number) {
+  let aguardando = 0;
+  let liberar!: () => void;
+  const porta = new Promise<void>((resolve) => {
+    liberar = resolve;
+  });
+  return async () => {
+    aguardando++;
+    if (aguardando === total) liberar();
+    await porta;
+  };
+}
+
 test("GET /validacao/:codigo retorna colaborador, benefício e id sem alterar o banco", async () => {
   const estado = estadoBase();
   await comBancoEmMemoria(estado, async (consultas) => {
@@ -220,38 +233,76 @@ test("GET /validacao/:codigo retorna colaborador, benefício e id sem alterar o 
     assert.equal(resposta.corpo.beneficio_nome, "Desconto Farmácia");
     assert.equal(resposta.corpo.status, "PENDENTE");
     assert.equal(Object.hasOwn(resposta.corpo, "beneficio_conveniado_id"), false);
+
+    const porUuidMaiusculo = await executar(resgateController.consultar, {
+      params: { codigo: "550E8400-E29B-41D4-A716-446655440000" },
+      usuario: { id: 4, escopo: "CONVENIADO" },
+    });
+    assert.equal(porUuidMaiusculo.status, 200);
+    assert.equal(porUuidMaiusculo.corpo.id, 100);
+
+    const codigoLongo = await executar(resgateController.consultar, {
+      params: { codigo: "a".repeat(65) },
+      usuario: { id: 4, escopo: "CONVENIADO" },
+    });
+    assert.equal(codigoLongo.status, 400);
+
     assert.equal(consultas.some((c) => c.sql.startsWith("update ")), false);
   });
 });
 
-test("cenário 1: validação rejeita código inexistente com 404 sem alterar o banco", async () => {
+test("cenário 1: validação rejeita código curto e UUID inexistentes e decisão rejeita ID inexistente com 404", async () => {
   const estado = estadoBase();
+  const erro404 = (erro: unknown) => erro instanceof ErroResgate && erro.status === 404;
+
   await comBancoEmMemoria(estado, async (consultas) => {
+    await assert.rejects(() => resgateModel.conferirParaValidar(4, "NAOEX1"), erro404);
     await assert.rejects(
-      () => resgateModel.conferirParaValidar(4, "NAOEX1"),
-      (erro: unknown) => erro instanceof ErroResgate && erro.status === 404,
+      () => resgateModel.conferirParaValidar(4, "00000000-0000-4000-8000-000000000000"),
+      erro404,
     );
+    await assert.rejects(() => resgateModel.decidir(4, 999999, true, "APP_CONVENIADO"), erro404);
+    await assert.rejects(() => resgateModel.decidir(4, 999999, false, "APP_CONVENIADO"), erro404);
     assert.equal(consultas.some((c) => c.sql.startsWith("update ")), false);
   });
 });
 
-test("cenário 2: resgate expirado é rejeitado na consulta sem UPDATE no banco e impedido na aprovação", async () => {
+test("cenário 2: resgate expirado é rejeitado na consulta sem UPDATE e impedido na aprovação e reprovação", async () => {
   const estado = estadoBase();
   estado.utilizacoes[0].data_expiracao = "2020-01-01 00:00:00";
+  const erroExpirada = (erro: unknown) =>
+    erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "EXPIRADA";
 
   await comBancoEmMemoria(estado, async (consultas) => {
-    await assert.rejects(
-      () => resgateModel.conferirParaValidar(4, "ABC234"),
-      (erro: unknown) => erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "EXPIRADA",
-    );
+    await assert.rejects(() => resgateModel.conferirParaValidar(4, "ABC234"), erroExpirada);
     assert.equal(consultas.some((c) => c.sql.startsWith("update ")), false);
     assert.equal(estado.utilizacoes[0].status, "PENDENTE");
 
-    await assert.rejects(
-      () => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"),
-      (erro: unknown) => erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "EXPIRADA",
-    );
+    await assert.rejects(() => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"), erroExpirada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, false, "APP_CONVENIADO"), erroExpirada);
     assert.equal(estado.utilizacoes[0].status, "PENDENTE");
+    assert.equal(estado.utilizacoes[0].data_validacao, null);
+  });
+});
+
+test("cenário 2b: prazo vencido entre a validação e a aprovação recusa a decisão sem alterar o banco", async () => {
+  const estado = estadoBase();
+  const erroExpirada = (erro: unknown) =>
+    erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "EXPIRADA";
+
+  await comBancoEmMemoria(estado, async (consultas) => {
+    const validado = await resgateModel.conferirParaValidar(4, "550e8400-e29b-41d4-a716-446655440000");
+    assert.equal(validado.resgate.id, 100);
+    assert.equal(validado.resgate.status, "PENDENTE");
+
+    estado.utilizacoes[0].data_expiracao = "2020-01-01 00:00:00";
+
+    await assert.rejects(() => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"), erroExpirada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, false, "APP_CONVENIADO"), erroExpirada);
+    assert.equal(consultas.some((c) => c.sql.startsWith("update ")), false);
+    assert.equal(estado.utilizacoes[0].status, "PENDENTE");
+    assert.equal(estado.utilizacoes[0].beneficio_conveniado_id, null);
+    assert.equal(estado.utilizacoes[0].data_validacao, null);
   });
 });
 
@@ -263,43 +314,69 @@ test("cenário 3: benefício não vinculado ao conveniado e oferta pré-vinculad
   await comBancoEmMemoria(estado, async () => {
     await assert.rejects(() => resgateModel.conferirParaValidar(5, "ABC234"), erroNaoEncontrado);
     await assert.rejects(() => resgateModel.decidir(5, 100, true, "APP_CONVENIADO"), erroNaoEncontrado);
+    await assert.rejects(() => resgateModel.decidir(5, 100, false, "APP_CONVENIADO"), erroNaoEncontrado);
 
     estado.ofertas.push({ id: 30, beneficio_id: 1, conveniado_id: 2, status: "ATIVO" });
     estado.utilizacoes[0].beneficio_conveniado_id = 10;
     await assert.rejects(() => resgateModel.conferirParaValidar(5, "ABC234"), erroNaoEncontrado);
     await assert.rejects(() => resgateModel.decidir(5, 100, true, "APP_CONVENIADO"), erroNaoEncontrado);
+    await assert.rejects(() => resgateModel.decidir(5, 100, false, "APP_CONVENIADO"), erroNaoEncontrado);
     assert.equal(estado.utilizacoes[0].beneficio_conveniado_id, 10);
     assert.equal(estado.utilizacoes[0].status, "PENDENTE");
   });
 });
 
-test("cenário 4: resgate já aprovado impede nova aprovação e reprovação", async () => {
+test("cenário 4: resgate já aprovado impede nova validação, aprovação e reprovação sem alterar o registro", async () => {
   const estado = estadoBase();
+  const erroAprovada = (erro: unknown) =>
+    erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "APROVADA";
+
   await comBancoEmMemoria(estado, async () => {
     const aprovado = await resgateModel.decidir(4, 100, true, "APP_CONVENIADO");
     assert.equal(aprovado.status, "APROVADA");
     assert.equal(aprovado.conveniado_id, 1);
+    const dataGravada = estado.utilizacoes[0].data_validacao;
+    const ofertaGravada = estado.utilizacoes[0].beneficio_conveniado_id;
 
-    await assert.rejects(
-      () => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"),
-      (erro: unknown) => erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "APROVADA",
-    );
-    await assert.rejects(
-      () => resgateModel.decidir(4, 100, false, "APP_CONVENIADO", "Recusa tardia"),
-      (erro: unknown) => erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "APROVADA",
-    );
+    await assert.rejects(() => resgateModel.conferirParaValidar(4, "ABC234"), erroAprovada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"), erroAprovada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, false, "APP_CONVENIADO", "Recusa tardia"), erroAprovada);
     assert.equal(estado.utilizacoes[0].status, "APROVADA");
+    assert.equal(estado.utilizacoes[0].data_validacao, dataGravada);
+    assert.equal(estado.utilizacoes[0].beneficio_conveniado_id, ofertaGravada);
   });
 });
 
-test("cenário 5: duas aprovações simultâneas efetivam apenas uma aprovação pelo UPDATE condicional", async () => {
+test("cenário 4b: resgate já reprovado impede nova validação, aprovação e reprovação sem alterar o registro", async () => {
+  const estado = estadoBase();
+  const erroReprovada = (erro: unknown) =>
+    erro instanceof ErroResgate && erro.status === 409 && erro.extra.status === "REPROVADA";
+
+  await comBancoEmMemoria(estado, async () => {
+    const reprovado = await resgateModel.decidir(4, 100, false, "APP_CONVENIADO", "Recusado");
+    assert.equal(reprovado.status, "REPROVADA");
+    const dataGravada = estado.utilizacoes[0].data_validacao;
+    const ofertaGravada = estado.utilizacoes[0].beneficio_conveniado_id;
+
+    await assert.rejects(() => resgateModel.conferirParaValidar(4, "ABC234"), erroReprovada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, true, "APP_CONVENIADO"), erroReprovada);
+    await assert.rejects(() => resgateModel.decidir(4, 100, false, "APP_CONVENIADO", "Segunda recusa"), erroReprovada);
+    assert.equal(estado.utilizacoes[0].status, "REPROVADA");
+    assert.equal(estado.utilizacoes[0].data_validacao, dataGravada);
+    assert.equal(estado.utilizacoes[0].beneficio_conveniado_id, ofertaGravada);
+    assert.equal(estado.utilizacoes[0].observacoes, "Recusado");
+  });
+});
+
+test("cenário 5: duas aprovações simultâneas com barreira efetivam apenas uma aprovação pelo UPDATE condicional", async () => {
   const estado = estadoBase();
   estado.ofertas.push({ id: 30, beneficio_id: 1, conveniado_id: 2, status: "ATIVO" });
 
   await comBancoEmMemoria(estado, async () => {
+    const largarJuntas = criarBarreira(2);
     const resultados = await Promise.allSettled([
-      resgateModel.decidir(4, 100, true, "APP_CONVENIADO"),
-      resgateModel.decidir(5, 100, true, "APP_CONVENIADO"),
+      largarJuntas().then(() => resgateModel.decidir(4, 100, true, "APP_CONVENIADO")),
+      largarJuntas().then(() => resgateModel.decidir(5, 100, true, "APP_CONVENIADO")),
     ]);
 
     const sucessos = resultados.filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled");
@@ -312,5 +389,7 @@ test("cenário 5: duas aprovações simultâneas efetivam apenas uma aprovação
     assert.equal(falhas[0].reason.status, 409);
     assert.equal(falhas[0].reason.extra.status, "APROVADA");
     assert.equal(estado.utilizacoes[0].status, "APROVADA");
+    assert.equal(estado.utilizacoes[0].data_validacao, sucessos[0].value.data_validacao);
+    assert.equal(estado.utilizacoes[0].beneficio_conveniado_id, sucessos[0].value.conveniado_id === 1 ? 10 : 30);
   });
 });

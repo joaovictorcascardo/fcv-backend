@@ -43,6 +43,8 @@ test("ciclo semanal vira na segunda ou no dia da semana do dia_reset", () => {
 
 test("solicitação exatamente na virada já está no ciclo novo", () => {
   assert.equal(calcularExpiracao(mensal(), "2026-12-01 00:00:00"), "2026-12-01 03:00:00");
+  assert.equal(calcularExpiracao(mensal(), "2026-11-30 23:59:59"), "2026-12-01 00:00:00");
+  assert.equal(calcularExpiracao(mensal(), "2026-11-30 20:59:59"), "2026-11-30 23:59:59");
 });
 
 test("janela móvel vale só a regra das 3 horas", () => {

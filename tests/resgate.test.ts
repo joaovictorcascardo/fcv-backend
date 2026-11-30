@@ -9,7 +9,7 @@ import { autenticar } from "../src/middlewares/autenticar";
 import { acessoModel } from "../src/models/acessoModel";
 import { atualizarDecisaoCondicional } from "../src/queries/validacao";
 import { gerarCodigoValidacao, normalizarCodigo } from "../src/utils/codigo";
-import { combinarObservacoes } from "../src/utils/resgate";
+import { comTempo, combinarObservacoes } from "../src/utils/resgate";
 
 test.after(() => db.destroy());
 
@@ -60,6 +60,17 @@ test("combinarObservacoes preserva texto anterior ao registrar motivo", () => {
   assert.equal(combinarObservacoes(null, undefined), undefined);
   assert.equal(combinarObservacoes(null, "Documento vencido"), "Documento vencido");
   assert.equal(combinarObservacoes("  Nota prévia  ", "Recusado no balcão"), "Nota prévia\nRecusado no balcão");
+});
+
+test("comTempo trata expiração no segundo exato como EXPIRADA e 1 segundo antes como PENDENTE", () => {
+  const base = { id: 1, status: "PENDENTE", data_expiracao: "2026-11-30 12:00:00" };
+  const antes = comTempo(base, "2026-11-30 11:59:59");
+  assert.equal(antes.status, "PENDENTE");
+  assert.equal(antes.segundos_restantes, 1);
+
+  const limite = comTempo(base, "2026-11-30 12:00:00");
+  assert.equal(limite.status, "EXPIRADA");
+  assert.equal(limite.segundos_restantes, 0);
 });
 
 test("atualização condicional da decisão exige status PENDENTE, prazo vigente e oferta compatível", () => {
