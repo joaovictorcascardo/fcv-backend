@@ -477,6 +477,255 @@ describe("listagens HTTP com MySQL real em banco novo e isolado", { skip: !habil
     assert.ok(await banco!("beneficio").where({ id: 1 }).first());
     assert.ok(await banco!("utilizacao").where({ id: 1 }).first());
   });
+
+  async function comPerfilConveniadoAtivo(corpo: (tokens: { loja1: string; loja2: string; colab2: string }) => Promise<void>) {
+    await banco!("perfil_acesso").where({ id: 3 }).update({ status: "ATIVO" });
+    const loja1 = jwt.sign({ id: 4, escopo: "CONVENIADO" }, process.env.JWT_SEGREDO!, { expiresIn: "5m" });
+    const loja2 = jwt.sign({ id: 5, escopo: "CONVENIADO" }, process.env.JWT_SEGREDO!, { expiresIn: "5m" });
+    const colab2 = jwt.sign({ id: 2, escopo: "COLABORADOR" }, process.env.JWT_SEGREDO!, { expiresIn: "5m" });
+    try {
+      await corpo({ loja1, loja2, colab2 });
+    } finally {
+      await banco!("perfil_acesso").where({ id: 3 }).update({ status: "INATIVO" });
+    }
+  }
+
+  test("fluxo de resgate: solicitação, validação somente leitura, aprovação por id e reprovação com motivo", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja1, loja2, colab2 }) => {
+      const criados: number[] = [];
+      try {
+        const pedido = await escrever("POST", "resgates", { beneficio_id: 1 }, colab2);
+        assert.equal(pedido.status, 201);
+        criados.push(pedido.corpo.id);
+        assert.equal(pedido.corpo.status, "PENDENTE");
+        assert.ok(pedido.corpo.id > 0);
+        assert.ok(pedido.corpo.token_qrcode);
+        assert.match(pedido.corpo.codigo_validacao, /^[A-Z0-9]{6}$/);
+
+        const consulta = await get(`validacao/${pedido.corpo.codigo_validacao}`, loja1);
+        assert.equal(consulta.status, 200);
+        assert.equal(consulta.corpo.id, pedido.corpo.id);
+        assert.equal(consulta.corpo.colaborador_id, 2);
+        assert.equal(consulta.corpo.colaborador_nome, "Bruno");
+        assert.equal(consulta.corpo.beneficio_id, 1);
+        assert.equal(consulta.corpo.beneficio_nome, "Mesmo nome");
+        assert.equal(consulta.corpo.status, "PENDENTE");
+
+        const aposConsulta = await banco!("utilizacao").where({ id: pedido.corpo.id }).first();
+        assert.equal(aposConsulta.status, "PENDENTE");
+        assert.equal(aposConsulta.beneficio_conveniado_id, null);
+
+        const aprovacao = await escrever(
+          "POST",
+          `validacao/${consulta.corpo.id}/aprovar`,
+          { conveniado_id: 2, canal_validacao: "APP_CONVENIADO" },
+          loja1,
+        );
+        assert.equal(aprovacao.status, 200);
+        assert.equal(aprovacao.corpo.status, "APROVADA");
+        assert.equal(aprovacao.corpo.conveniado_id, 1);
+        assert.ok(aprovacao.corpo.data_validacao);
+
+        const pedido2 = await escrever("POST", "resgates", { beneficio_id: 2 }, colab2);
+        assert.equal(pedido2.status, 201);
+        criados.push(pedido2.corpo.id);
+        await banco!("utilizacao").where({ id: pedido2.corpo.id }).update({ observacoes: "Nota anterior" });
+
+        const reprovacao = await escrever(
+          "POST",
+          `validacao/${pedido2.corpo.id}/reprovar`,
+          { motivo: "Documento divergente" },
+          loja2,
+        );
+        assert.equal(reprovacao.status, 200);
+        assert.equal(reprovacao.corpo.status, "REPROVADA");
+        assert.equal(reprovacao.corpo.conveniado_id, 2);
+        assert.equal(reprovacao.corpo.observacoes, "Nota anterior\nDocumento divergente");
+      } finally {
+        if (criados.length) await banco!("utilizacao").whereIn("id", criados).del();
+      }
+    });
+  });
+
+  test("validação rejeita código inexistente e decisão por id rejeita código ou id inexistente", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja1 }) => {
+      assert.equal((await get("validacao/NAOEX1", loja1)).status, 404);
+      assert.equal((await escrever("POST", "validacao/NAOEX1/aprovar", {}, loja1)).status, 400);
+      assert.equal((await escrever("POST", "validacao/999999/aprovar", {}, loja1)).status, 404);
+      assert.equal((await escrever("POST", "validacao/999999/reprovar", {}, loja1)).status, 404);
+    });
+  });
+
+  test("resgate expirado: validação não altera o banco e aprovação/reprovação são impedidas", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja1 }) => {
+      const [id] = await banco!("utilizacao").insert({
+        colaborador_id: 2,
+        beneficio_id: 1,
+        token_qrcode: randomUUID(),
+        codigo_validacao: "EXP901",
+        data_solicitacao: "2020-01-01 08:00:00",
+        data_expiracao: "2020-01-01 11:00:00",
+        valor_aplicado: 10,
+        status: "PENDENTE",
+      });
+      try {
+        const consulta = await get("validacao/EXP901", loja1);
+        assert.equal(consulta.status, 409);
+        assert.equal(consulta.corpo.status, "EXPIRADA");
+
+        // GET de validação não pode alterar o status no banco.
+        const salvo = await banco!("utilizacao").where({ id }).first();
+        assert.equal(salvo.status, "PENDENTE");
+
+        const aprovacao = await escrever("POST", `validacao/${id}/aprovar`, {}, loja1);
+        assert.equal(aprovacao.status, 409);
+        assert.equal(aprovacao.corpo.status, "EXPIRADA");
+
+        const reprovacao = await escrever("POST", `validacao/${id}/reprovar`, {}, loja1);
+        assert.equal(reprovacao.status, 409);
+        assert.equal(reprovacao.corpo.status, "EXPIRADA");
+      } finally {
+        await banco!("utilizacao").where({ id }).del();
+      }
+    });
+  });
+
+  test("benefício não vinculado ao conveniado é rejeitado e oferta pré-vinculada não pode ser sobrescrita", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja2 }) => {
+      const [idLivre] = await banco!("utilizacao").insert({
+        colaborador_id: 2,
+        beneficio_id: 1,
+        token_qrcode: randomUUID(),
+        codigo_validacao: "NVL901",
+        data_solicitacao: "2026-11-29 10:00:00",
+        data_expiracao: "2030-01-01 00:00:00",
+        valor_aplicado: 10,
+        status: "PENDENTE",
+      });
+      let ofertaExtraId: number | undefined;
+      let idPreVinculado: number | undefined;
+      try {
+        assert.equal((await get("validacao/NVL901", loja2)).status, 404);
+        assert.equal((await escrever("POST", `validacao/${idLivre}/aprovar`, {}, loja2)).status, 404);
+        assert.equal((await escrever("POST", `validacao/${idLivre}/reprovar`, {}, loja2)).status, 404);
+        assert.equal((await banco!("utilizacao").where({ id: idLivre }).first()).status, "PENDENTE");
+
+        [ofertaExtraId] = await banco!("beneficio_conveniado").insert({ beneficio_id: 1, conveniado_id: 2, status: "ATIVO" });
+        [idPreVinculado] = await banco!("utilizacao").insert({
+          colaborador_id: 2,
+          beneficio_id: 1,
+          beneficio_conveniado_id: 1,
+          token_qrcode: randomUUID(),
+          codigo_validacao: "PRV901",
+          data_solicitacao: "2026-11-29 10:00:00",
+          data_expiracao: "2030-01-01 00:00:00",
+          valor_aplicado: 10,
+          status: "PENDENTE",
+        });
+
+        assert.equal((await get("validacao/PRV901", loja2)).status, 404);
+        assert.equal((await escrever("POST", `validacao/${idPreVinculado}/aprovar`, {}, loja2)).status, 404);
+        const preservado = await banco!("utilizacao").where({ id: idPreVinculado }).first();
+        assert.equal(preservado.status, "PENDENTE");
+        assert.equal(preservado.beneficio_conveniado_id, 1);
+      } finally {
+        if (idPreVinculado) await banco!("utilizacao").where({ id: idPreVinculado }).del();
+        await banco!("utilizacao").where({ id: idLivre }).del();
+        if (ofertaExtraId) await banco!("beneficio_conveniado").where({ id: ofertaExtraId }).del();
+      }
+    });
+  });
+
+  test("resgate já aprovado impede nova aprovação e reprovação", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja1 }) => {
+      const [id] = await banco!("utilizacao").insert({
+        colaborador_id: 2,
+        beneficio_id: 1,
+        token_qrcode: randomUUID(),
+        codigo_validacao: "APR901",
+        data_solicitacao: "2026-11-29 10:00:00",
+        data_expiracao: "2030-01-01 00:00:00",
+        valor_aplicado: 10,
+        status: "PENDENTE",
+      });
+      try {
+        const primeira = await escrever("POST", `validacao/${id}/aprovar`, {}, loja1);
+        assert.equal(primeira.status, 200);
+        const salvoDepoisDaPrimeira = await banco!("utilizacao").where({ id }).first();
+
+        const segunda = await escrever("POST", `validacao/${id}/aprovar`, {}, loja1);
+        assert.equal(segunda.status, 409);
+        assert.equal(segunda.corpo.status, "APROVADA");
+
+        const reprovarDepois = await escrever("POST", `validacao/${id}/reprovar`, { motivo: "Tarde demais" }, loja1);
+        assert.equal(reprovarDepois.status, 409);
+        assert.equal(reprovarDepois.corpo.status, "APROVADA");
+
+        const salvoFinal = await banco!("utilizacao").where({ id }).first();
+        assert.equal(salvoFinal.status, "APROVADA");
+        assert.equal(salvoFinal.beneficio_conveniado_id, salvoDepoisDaPrimeira.beneficio_conveniado_id);
+        assert.equal(salvoFinal.data_validacao, salvoDepoisDaPrimeira.data_validacao);
+      } finally {
+        await banco!("utilizacao").where({ id }).del();
+      }
+    });
+  });
+
+  test("duas aprovações simultâneas e aprovação x reprovação simultâneas efetivam apenas uma decisão", async () => {
+    await comPerfilConveniadoAtivo(async ({ loja1, loja2 }) => {
+      const [ofertaLoja2] = await banco!("beneficio_conveniado").insert({ beneficio_id: 1, conveniado_id: 2, status: "ATIVO" });
+      const ids: number[] = [];
+      const criarPendente = async (codigo: string) => {
+        const [id] = await banco!("utilizacao").insert({
+          colaborador_id: 2,
+          beneficio_id: 1,
+          token_qrcode: randomUUID(),
+          codigo_validacao: codigo,
+          data_solicitacao: "2026-11-29 10:00:00",
+          data_expiracao: "2030-01-01 00:00:00",
+          valor_aplicado: 10,
+          status: "PENDENTE",
+        });
+        ids.push(id);
+        return id;
+      };
+      try {
+        const idMesmoConveniado = await criarPendente("CON901");
+        const r1 = await Promise.all([
+          escrever("POST", `validacao/${idMesmoConveniado}/aprovar`, {}, loja1),
+          escrever("POST", `validacao/${idMesmoConveniado}/aprovar`, {}, loja1),
+        ]);
+        assert.deepEqual(r1.map((r) => r.status).sort(), [200, 409]);
+        assert.equal((await banco!("utilizacao").where({ id: idMesmoConveniado }).first()).status, "APROVADA");
+
+        const idDoisConveniados = await criarPendente("CON902");
+        const r2 = await Promise.all([
+          escrever("POST", `validacao/${idDoisConveniados}/aprovar`, {}, loja1),
+          escrever("POST", `validacao/${idDoisConveniados}/aprovar`, {}, loja2),
+        ]);
+        assert.deepEqual(r2.map((r) => r.status).sort(), [200, 409]);
+        const vencedor = r2.find((r) => r.status === 200)!;
+        const perdedor = r2.find((r) => r.status === 409)!;
+        assert.equal(perdedor.corpo.status, "APROVADA");
+        const salvo2 = await banco!("utilizacao").where({ id: idDoisConveniados }).first();
+        assert.equal(salvo2.status, "APROVADA");
+        assert.equal(salvo2.beneficio_conveniado_id, vencedor.corpo.conveniado_id === 1 ? 1 : ofertaLoja2);
+
+        const idConflitoDecisao = await criarPendente("CON903");
+        const r3 = await Promise.all([
+          escrever("POST", `validacao/${idConflitoDecisao}/aprovar`, {}, loja1),
+          escrever("POST", `validacao/${idConflitoDecisao}/reprovar`, { motivo: "Conflito" }, loja1),
+        ]);
+        assert.deepEqual(r3.map((r) => r.status).sort(), [200, 409]);
+        const venceu = r3.find((r) => r.status === 200)!;
+        const salvo3 = await banco!("utilizacao").where({ id: idConflitoDecisao }).first();
+        assert.equal(salvo3.status, venceu.corpo.status);
+      } finally {
+        if (ids.length) await banco!("utilizacao").whereIn("id", ids).del();
+        await banco!("beneficio_conveniado").where({ id: ofertaLoja2 }).del();
+      }
+    });
+  });
 });
 
 async function inserirFixtures(banco: Knex) {
