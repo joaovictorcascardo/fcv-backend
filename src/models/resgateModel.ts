@@ -3,68 +3,22 @@ import type { Knex } from "knex";
 import db from "../database/db";
 import { calcularExpiracao, cicloAtual, type RegraCiclo } from "../utils/ciclo";
 import { gerarCodigoValidacao } from "../utils/codigo";
-import { agora, segundosEntre } from "../utils/tempo";
+import { agora } from "../utils/tempo";
+import {
+  ErroResgate,
+  MENSAGEM_ENCERRADO,
+  NAO_ENCONTRADO,
+  comTempo,
+  combinarObservacoes,
+  formatarDataHora,
+} from "../utils/resgate";
+import {
+  atualizarDecisaoCondicional,
+  detalharResgate,
+  validarResgateParaConveniado,
+} from "../queries/validacao";
 
-export class ErroResgate extends Error {
-  constructor(public status: number, mensagem: string, public extra: Record<string, unknown> = {}) {
-    super(mensagem);
-  }
-}
-
-export function formatarDataHora(texto: string) {
-  const [data, hora] = texto.slice(0, 16).split(" ");
-  const [ano, mes, dia] = data.split("-");
-  return `${dia}/${mes}/${ano} às ${hora}`;
-}
-
-const NAO_ENCONTRADO = "Resgate não encontrado neste estabelecimento. Confira o código e se o benefício é aceito aqui";
-
-const MENSAGEM_ENCERRADO: Record<string, string> = {
-  APROVADA: "Este resgate já foi aprovado",
-  REPROVADA: "Este resgate já foi reprovado",
-  ESTORNADA: "Este resgate foi estornado pela FCV",
-  CANCELADA: "Este resgate foi cancelado",
-  EXPIRADA: "Este resgate expirou. Peça para o colaborador solicitar de novo",
-};
-
-function detalhar(conexao: Knex | Knex.Transaction) {
-  return conexao("utilizacao")
-    .leftJoin("beneficio", "beneficio.id", "utilizacao.beneficio_id")
-    .leftJoin("beneficio_conveniado as oferta", "oferta.id", "utilizacao.beneficio_conveniado_id")
-    .leftJoin("conveniado", "conveniado.id", "oferta.conveniado_id")
-    .join("colaborador", "colaborador.id", "utilizacao.colaborador_id")
-    .join("usuario", "usuario.id", "colaborador.usuario_id")
-    .select(
-      "utilizacao.id",
-      "utilizacao.status",
-      "utilizacao.token_qrcode",
-      "utilizacao.codigo_validacao",
-      "utilizacao.data_solicitacao",
-      "utilizacao.data_expiracao",
-      "utilizacao.data_validacao",
-      "utilizacao.valor_aplicado",
-      "utilizacao.canal_validacao",
-      "utilizacao.observacoes",
-      "utilizacao.colaborador_id",
-      "usuario.nome as colaborador_nome",
-      "utilizacao.beneficio_id",
-      "beneficio.nome as beneficio_nome",
-      "beneficio.descricao as beneficio_descricao",
-      "beneficio.tipo_beneficio",
-      "beneficio.valor as beneficio_valor",
-      "conveniado.id as conveniado_id",
-      "conveniado.nome_fantasia as conveniado_nome",
-    );
-}
-
-type Resgate = Record<string, any>;
-
-function comTempo(resgate: Resgate, momento: string): Resgate {
-  const vencido = resgate.status === "PENDENTE" && resgate.data_expiracao <= momento;
-  const status = vencido ? "EXPIRADA" : resgate.status;
-  const restante = status === "PENDENTE" ? Math.max(0, segundosEntre(momento, resgate.data_expiracao)) : 0;
-  return { ...resgate, status, segundos_restantes: restante };
-}
+export { ErroResgate, atualizarDecisaoCondicional, combinarObservacoes, formatarDataHora };
 
 async function contarNoCiclo(trx: Knex.Transaction, colaboradorId: number, beneficioId: number, inicio: string, momento: string) {
   const linha = await trx("utilizacao")
@@ -84,6 +38,33 @@ async function codigoLivre(trx: Knex.Transaction) {
   let codigo = gerarCodigoValidacao();
   while (await trx("utilizacao").where({ codigo_validacao: codigo }).first()) codigo = gerarCodigoValidacao();
   return codigo;
+}
+
+async function inserirResgate(
+  trx: Knex.Transaction,
+  dados: {
+    colaborador_id: number;
+    beneficio_id: number;
+    data_solicitacao: string;
+    data_expiracao: string;
+    valor_aplicado: number;
+  },
+) {
+  for (let tentativa = 0; tentativa < 3; tentativa++) {
+    try {
+      const [novoId] = await trx("utilizacao").insert({
+        ...dados,
+        token_qrcode: randomUUID(),
+        codigo_validacao: await codigoLivre(trx),
+        status: "PENDENTE",
+      });
+      return novoId;
+    } catch (erro: any) {
+      if (erro?.code === "ER_DUP_ENTRY" && tentativa < 2) continue;
+      throw erro;
+    }
+  }
+  throw new ErroResgate(409, "Não foi possível gerar um código de resgate agora. Tente de novo");
 }
 
 export const resgateModel = {
@@ -127,23 +108,19 @@ export const resgateModel = {
         });
       }
 
-      const [novoId] = await trx("utilizacao").insert({
+      return inserirResgate(trx, {
         colaborador_id: colaborador.id,
         beneficio_id: beneficioId,
-        token_qrcode: randomUUID(),
-        codigo_validacao: await codigoLivre(trx),
         data_solicitacao: momento,
         data_expiracao: calcularExpiracao(regra, momento),
         valor_aplicado: beneficio.valor,
-        status: "PENDENTE",
       });
-      return novoId;
     });
     return this.buscarDoColaborador(usuarioId, id);
   },
 
   async buscarDoColaborador(usuarioId: number, id: number) {
-    const resgate = await detalhar(db).where({ "utilizacao.id": id, "usuario.id": usuarioId }).first();
+    const resgate = await detalharResgate(db).where({ "utilizacao.id": id, "usuario.id": usuarioId }).first();
     return resgate ? comTempo(resgate, agora()) : null;
   },
 
@@ -163,62 +140,37 @@ export const resgateModel = {
   },
 
   async conferirParaValidar(usuarioConveniadoId: number, codigo: string) {
-    const conveniado = await db("conveniado").where({ usuario_id: usuarioConveniadoId }).first();
-    if (!conveniado) throw new ErroResgate(404, "Cadastro de conveniado não encontrado");
-
-    const resgate = await detalhar(db)
-      .where(function () {
-        this.where("utilizacao.token_qrcode", codigo).orWhere("utilizacao.codigo_validacao", codigo);
-      })
-      .first();
-    const oferta = resgate?.beneficio_id
-      ? await db("beneficio_conveniado")
-          .where({ beneficio_id: resgate.beneficio_id, conveniado_id: conveniado.id, status: "ATIVO" })
-          .first()
-      : null;
-    if (!resgate || !oferta) throw new ErroResgate(404, NAO_ENCONTRADO);
-
-    const momento = agora();
-    if (resgate.status === "PENDENTE" && resgate.data_expiracao <= momento) {
-      await db("utilizacao").where({ id: resgate.id, status: "PENDENTE" }).update({ status: "EXPIRADA" });
-      throw new ErroResgate(409, `Este resgate expirou em ${formatarDataHora(resgate.data_expiracao)}. Peça para o colaborador solicitar de novo`, {
-        status: "EXPIRADA",
-      });
-    }
-    if (resgate.status !== "PENDENTE") {
-      throw new ErroResgate(409, MENSAGEM_ENCERRADO[resgate.status] ?? "Este resgate já foi encerrado", { status: resgate.status });
-    }
-    return { resgate: comTempo(resgate, momento), oferta, conveniado };
+    return validarResgateParaConveniado(db, usuarioConveniadoId, { codigo }, true);
   },
 
-  async decidir(usuarioConveniadoId: number, codigo: string, aprovar: boolean, canal: string, motivo?: string) {
-    const { resgate, oferta } = await this.conferirParaValidar(usuarioConveniadoId, codigo);
+  async decidir(usuarioConveniadoId: number, resgateId: number, aprovar: boolean, canal: string, motivo?: string) {
+    const resultado = await db.transaction(async (trx) => {
+      // Lock exclusivo antes de qualquer leitura garante snapshot atualizado no InnoDB (REPEATABLE READ).
+      await trx("utilizacao").where({ id: resgateId }).forUpdate().first("id");
 
-    if (aprovar) {
-      const beneficio = await db("beneficio").where({ id: resgate.beneficio_id }).first("status");
-      if (beneficio?.status !== "ATIVO") throw new ErroResgate(409, "Este benefício não está mais ativo");
-      const colaborador = await db("colaborador").where({ id: resgate.colaborador_id }).first("status");
-      if (colaborador?.status !== "ATIVO") throw new ErroResgate(409, "O colaborador não está mais ativo");
-    }
-
-    const momento = agora();
-    const alterados = await db("utilizacao")
-      .where({ id: resgate.id, status: "PENDENTE" })
-      .where("data_expiracao", ">", momento)
-      .update({
+      const { resgate, oferta } = await validarResgateParaConveniado(trx, usuarioConveniadoId, { id: resgateId }, aprovar);
+      const momento = agora();
+      const observacoes = combinarObservacoes(resgate.observacoes, motivo);
+      const alterados = await atualizarDecisaoCondicional(trx, {
+        id: resgate.id,
+        ofertaId: oferta.id,
         status: aprovar ? "APROVADA" : "REPROVADA",
-        beneficio_conveniado_id: oferta.id,
-        data_validacao: momento,
-        canal_validacao: canal,
-        ...(motivo ? { observacoes: motivo } : {}),
+        momento,
+        canal,
+        observacoes,
       });
 
-    if (!alterados) {
-      const atual = await db("utilizacao").where({ id: resgate.id }).first("status", "data_expiracao");
+      if (!alterados) return null;
+      const final = await detalharResgate(trx).where("utilizacao.id", resgate.id).first();
+      return comTempo(final, momento);
+    });
+
+    if (!resultado) {
+      const atual = await db("utilizacao").where({ id: resgateId }).first("status", "data_expiracao");
+      if (!atual) throw new ErroResgate(404, NAO_ENCONTRADO);
       const status = comTempo(atual, agora()).status;
       throw new ErroResgate(409, MENSAGEM_ENCERRADO[status] ?? "Este resgate acabou de ser validado em outra leitura", { status });
     }
-    const final = await detalhar(db).where("utilizacao.id", resgate.id).first();
-    return comTempo(final, momento);
+    return resultado;
   },
 };
