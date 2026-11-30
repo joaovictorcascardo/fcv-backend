@@ -119,6 +119,7 @@ Resumo das rotas (todas começam com `/api/v1`):
 3. `PENDENTE` e `APROVADA` contam no limite do ciclo, e só pode haver um `PENDENTE` por benefício.
 4. O conveniado lê o QR (`token_qrcode`) ou digita o código em `GET /validacao/:codigo` (somente leitura, retorna colaborador, benefício e `id`) e decide em `POST /validacao/:id/aprovar` ou `/reprovar`. Só aí o conveniado e a data da validação são gravados em transação com atualização condicional atômica.
 5. Uma rotina roda a cada 5 minutos (`EXPIRACAO_MINUTOS` no `.env`) e marca como `EXPIRADA` o que venceu. Usa `GET_LOCK` do MySQL para rodar uma vez só, mesmo com mais de uma instância. Como toda leitura confere a data, um pendente vencido já aparece como `EXPIRADA` antes da rotina passar.
+6. Outra rotina, ao subir a API e a cada 60 minutos (`CAMPANHAS_MINUTOS` no `.env`), marca como `ENCERRADA` as campanhas `ATIVA` ou `PLANEJADA` cuja `data_fim` já passou (data de São Paulo), com a trava `fcv_encerrar_campanhas`. `CANCELADA` não muda, e a campanha que termina hoje só encerra no dia seguinte.
 
 Fora o `/auth`, todas têm as cinco operações: `GET /rota` lista, `GET /rota/:id` mostra um, `POST /rota` cria, `PUT /rota/:id` altera (envie só os campos que mudaram) e `DELETE /rota/:id` exclui. A exceção é `/utilizacoes`: o `DELETE` cancela pelo status e nunca apaga (veja a [seção 10](#10-s4-06--preservação-do-histórico)).
 
