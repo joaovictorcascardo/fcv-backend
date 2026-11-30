@@ -64,7 +64,7 @@ const parametroCodigo = {
 
 function decisao(summary: string, description: string) {
   return {
-    parameters: [parametroCodigo],
+    parameters: [parametroId],
     post: {
       tags: ["Validação"],
       summary,
@@ -86,7 +86,7 @@ function decisao(summary: string, description: string) {
       },
       responses: {
         200: { description: "Resgate com o novo status", ...jsonResposta({ $ref: "#/components/schemas/Resgate" }) },
-        400: { description: "canal_validacao ou motivo inválido", ...erro("canal_validacao inválido. Use APP_CONVENIADO ou TERMINAL_IOT") },
+        400: { description: "ID, canal_validacao ou motivo inválido", ...erro("ID inválido. Informe um número inteiro positivo") },
         404: { description: "Não existe ou não é aceito neste estabelecimento", ...erro("Resgate não encontrado neste estabelecimento. Confira o código e se o benefício é aceito aqui") },
         409: { description: "Expirado, já decidido (inclusive por outra leitura ao mesmo tempo), benefício ou colaborador inativo", ...erro("Este resgate já foi aprovado") },
         429: { description: "Muitos códigos errados", ...erro("Muitos códigos errados. Tente de novo em 15 minuto(s)") },
@@ -1031,20 +1031,20 @@ export const documentacao = {
       parameters: [parametroCodigo],
       get: {
         tags: ["Validação"],
-        summary: "Conveniado confere o resgate antes de decidir",
-        description: "Aceita o conteúdo lido do QR (token_qrcode) ou o código de 6 letras digitado (maiúsculas ou minúsculas). Resgate inexistente e benefício não aceito neste estabelecimento recebem a mesma resposta 404. Depois de 10 códigos errados em 15 minutos, responde 429. Só CONVENIADO.",
+        summary: "Conveniado confere o resgate antes de decidir (somente leitura)",
+        description: "Aceita o conteúdo lido do QR (token_qrcode) ou o código de 6 letras digitado (maiúsculas ou minúsculas). Apenas consulta e retorna colaborador, benefício e id sem alterar o status no banco. Resgate inexistente e benefício não aceito neste estabelecimento recebem a mesma resposta 404. Depois de 10 códigos errados em 15 minutos, responde 429. Só CONVENIADO.",
         responses: {
           200: { description: "Resgate pendente e aceito aqui", ...jsonResposta({ $ref: "#/components/schemas/Resgate" }) },
           404: { description: "Não existe ou não é aceito neste estabelecimento", ...erro("Resgate não encontrado neste estabelecimento. Confira o código e se o benefício é aceito aqui") },
-          409: { description: "Expirado (grava EXPIRADA na hora), já decidido, benefício ou colaborador inativo. Vem também o campo status", ...erro("Este resgate expirou. Peça para o colaborador solicitar de novo") },
+          409: { description: "Expirado (sem alterar o banco), já decidido, benefício ou colaborador inativo. Vem também o campo status quando aplicável", ...erro("Este resgate expirou. Peça para o colaborador solicitar de novo") },
           429: { description: "Muitos códigos errados", ...erro("Muitos códigos errados. Tente de novo em 15 minuto(s)") },
           ...respostasComuns,
           403: { description: "Não é CONVENIADO", ...erro("Seu perfil não tem acesso a esta rota") },
         },
       },
     },
-    "/validacao/{codigo}/aprovar": decisao("Aprova o resgate", "Confere tudo de novo (pendente, prazo, estabelecimento, benefício e colaborador ativos) e muda para APROVADA com uma atualização condicional: se duas leituras chegarem juntas, só uma aprova. Grava o conveniado, a data da validação e o canal."),
-    "/validacao/{codigo}/reprovar": decisao("Reprova o resgate", "Mesmas conferências da aprovação; muda para REPROVADA e grava o motivo nas observações, se enviado."),
+    "/validacao/{id}/aprovar": decisao("Aprova o resgate pelo ID", "Recebe o ID retornado na validação, identifica o conveniado exclusivamente pelo JWT, confere tudo de novo (pendente, prazo, vínculo ativo com o estabelecimento, benefício e colaborador ativos) e muda para APROVADA em transação com atualização condicional atômica: se duas leituras chegarem juntas, só uma aprova."),
+    "/validacao/{id}/reprovar": decisao("Reprova o resgate pelo ID", "Recebe o ID retornado na validação, identifica o conveniado exclusivamente pelo JWT, confere vínculo, prazo e status pendente em transação com atualização condicional atômica; muda para REPROVADA e preserva o motivo em observações, se enviado."),
     "/categorias": {
       get: {
         tags: ["Categorias"],
